@@ -109,6 +109,83 @@ export function parseTime(input: string): string {
 }
 
 /**
+ * Get the UTC offset (e.g. "-04:00") for an IANA timezone at a specific
+ * instant, DST-aware.
+ */
+function getUtcOffsetAt(instant: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    timeZoneName: "shortOffset",
+  }).formatToParts(instant);
+  const raw = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT+0";
+  const match = raw.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
+  if (!match) {
+    return "+00:00";
+  }
+  const [, sign, hh, mm = "00"] = match;
+  return `${sign}${hh.padStart(2, "0")}:${mm.padStart(2, "0")}`;
+}
+
+function offsetStringToMinutes(offset: string): number {
+  const match = offset.match(/^([+-])(\d{2}):(\d{2})$/);
+  if (!match) {
+    return 0;
+  }
+  const [, sign, hh, mm] = match;
+  const total = Number(hh) * 60 + Number(mm);
+  return sign === "-" ? -total : total;
+}
+
+/**
+ * Appends the correct DST-aware UTC offset to a *naive* local wall-clock ISO
+ * datetime string (e.g. "2025-01-15T14:00:00" -> "2025-01-15T14:00:00-05:00"
+ * for America/New_York in winter, "-04:00" in summer).
+ *
+ * Skylight's calendar API takes starts_at/ends_at at face value with no
+ * timezone inference of its own - a bare offset-less string gets
+ * misinterpreted (silently off by several hours), so callers must never
+ * send one. Strings that already carry an explicit offset or "Z" are
+ * returned unchanged, since the caller already knows exactly what instant
+ * they mean.
+ *
+ * Uses a two-pass Intl.DateTimeFormat lookup rather than a fixed offset so
+ * this stays correct across DST transitions without needing a timezone
+ * database dependency.
+ */
+export function withTimezoneOffset(isoString: string, timeZone: string): string {
+  if (/(Z|[+-]\d{2}:\d{2})$/.test(isoString)) {
+    return isoString;
+  }
+
+  const match = isoString.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!match) {
+    // Not a recognizable naive datetime - return unchanged rather than guess.
+    return isoString;
+  }
+
+  const [, y, mo, d, h, mi, s] = match;
+  const year = Number(y);
+  const month = Number(mo);
+  const day = Number(d);
+  const hour = Number(h);
+  const minute = Number(mi);
+  const second = s ? Number(s) : 0;
+
+  // First pass: guess the offset by treating the naive components as UTC.
+  const guessUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const firstOffset = getUtcOffsetAt(new Date(guessUtcMs), timeZone);
+
+  // Second pass: refine using the actual instant (guess corrected by the
+  // first offset). This resolves the DST-boundary edge case where the
+  // offset at the naive guess differs from the offset at the real instant.
+  const refinedUtcMs = guessUtcMs - offsetStringToMinutes(firstOffset) * 60_000;
+  const offset = getUtcOffsetAt(new Date(refinedUtcMs), timeZone);
+
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${y}-${mo}-${d}T${pad(hour)}:${pad(minute)}:${pad(second)}${offset}`;
+}
+
+/**
  * Format a date for display
  */
 export function formatDateForDisplay(dateStr: string): string {

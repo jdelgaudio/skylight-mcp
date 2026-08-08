@@ -9,7 +9,7 @@ import {
   deleteCalendarEvent,
 } from "../api/endpoints/calendar.js";
 import { findCategoryByName, getCategories } from "../api/endpoints/categories.js";
-import { getTodayDate, parseDate, formatDateForDisplay } from "../utils/dates.js";
+import { getTodayDate, parseDate, formatDateForDisplay, withTimezoneOffset } from "../utils/dates.js";
 import { formatErrorForMcp } from "../utils/errors.js";
 import { getConfig } from "../config.js";
 
@@ -220,8 +220,16 @@ Parameters:
 Returns: The created event details.`,
     {
       summary: z.string().describe("Event title (e.g., 'Dentist Appointment')"),
-      startsAt: z.string().describe("Start time (ISO format like '2025-01-15T14:00:00')"),
-      endsAt: z.string().describe("End time (ISO format like '2025-01-15T15:00:00')"),
+      startsAt: z
+        .string()
+        .describe(
+          "Start time, e.g. '2025-01-15T14:00:00'. If given without a UTC offset, it's treated as local wall-clock time in the configured SKYLIGHT_TIMEZONE (not UTC) - include an explicit offset (e.g. '...-05:00') only if you mean a specific instant regardless of household timezone."
+        ),
+      endsAt: z
+        .string()
+        .describe(
+          "End time, e.g. '2025-01-15T15:00:00'. Same offset-less-means-local-timezone rule as startsAt."
+        ),
       allDay: z.boolean().optional().default(false).describe("True for all-day events"),
       description: z.string().optional().describe("Additional notes for the event"),
       location: z.string().optional().describe("Event location"),
@@ -245,8 +253,8 @@ Returns: The created event details.`,
 
         const event = await createCalendarEvent({
           summary,
-          starts_at: startsAt,
-          ends_at: endsAt,
+          starts_at: withTimezoneOffset(startsAt, config.timezone),
+          ends_at: withTimezoneOffset(endsAt, config.timezone),
           all_day: allDay,
           description,
           location,
@@ -295,8 +303,16 @@ Returns: The updated event details.`,
     {
       eventId: z.string().describe("ID of the event to update"),
       summary: z.string().optional().describe("New event title"),
-      startsAt: z.string().optional().describe("New start time (ISO format)"),
-      endsAt: z.string().optional().describe("New end time (ISO format)"),
+      startsAt: z
+        .string()
+        .optional()
+        .describe(
+          "New start time, e.g. '2025-01-15T14:00:00'. If given without a UTC offset, it's treated as local wall-clock time in the configured SKYLIGHT_TIMEZONE (not UTC)."
+        ),
+      endsAt: z
+        .string()
+        .optional()
+        .describe("New end time, e.g. '2025-01-15T15:00:00'. Same offset-less-means-local-timezone rule as startsAt."),
       allDay: z.boolean().optional().describe("Change to all-day event"),
       description: z.string().optional().describe("Updated notes"),
       location: z.string().optional().describe("Updated location"),
@@ -307,10 +323,11 @@ Returns: The updated event details.`,
     },
     async ({ eventId, summary, startsAt, endsAt, allDay, description, location, categoryNames }) => {
       try {
+        const config = getConfig();
         const updates: Record<string, unknown> = {};
         if (summary !== undefined) updates.summary = summary;
-        if (startsAt !== undefined) updates.starts_at = startsAt;
-        if (endsAt !== undefined) updates.ends_at = endsAt;
+        if (startsAt !== undefined) updates.starts_at = withTimezoneOffset(startsAt, config.timezone);
+        if (endsAt !== undefined) updates.ends_at = withTimezoneOffset(endsAt, config.timezone);
         if (allDay !== undefined) updates.all_day = allDay;
         if (description !== undefined) updates.description = description;
         if (location !== undefined) updates.location = location;

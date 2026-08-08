@@ -5,6 +5,7 @@ import {
   parseDate,
   parseTime,
   formatDateForDisplay,
+  withTimezoneOffset,
 } from "../src/utils/dates.js";
 
 describe("dates", () => {
@@ -137,6 +138,51 @@ describe("dates", () => {
     it("formats date for display", () => {
       expect(formatDateForDisplay("2025-06-15")).toMatch(/Sun.*Jun.*15/);
       expect(formatDateForDisplay("2025-12-25")).toMatch(/Thu.*Dec.*25/);
+    });
+  });
+
+  describe("withTimezoneOffset", () => {
+    it("appends the winter (EST) offset for a naive datetime", () => {
+      expect(withTimezoneOffset("2025-01-15T14:00:00", "America/New_York")).toBe(
+        "2025-01-15T14:00:00-05:00"
+      );
+    });
+
+    it("appends the summer (EDT) offset for a naive datetime", () => {
+      expect(withTimezoneOffset("2025-07-15T14:00:00", "America/New_York")).toBe(
+        "2025-07-15T14:00:00-04:00"
+      );
+    });
+
+    it("works for other IANA timezones", () => {
+      expect(withTimezoneOffset("2025-01-15T14:00:00", "America/Los_Angeles")).toBe(
+        "2025-01-15T14:00:00-08:00"
+      );
+      expect(withTimezoneOffset("2025-07-15T14:00:00", "America/Los_Angeles")).toBe(
+        "2025-07-15T14:00:00-07:00"
+      );
+    });
+
+    it("pads a datetime with no seconds", () => {
+      expect(withTimezoneOffset("2025-01-15T14:00", "America/New_York")).toBe(
+        "2025-01-15T14:00:00-05:00"
+      );
+    });
+
+    it("leaves a datetime with an explicit offset unchanged", () => {
+      expect(withTimezoneOffset("2025-01-15T14:00:00-08:00", "America/New_York")).toBe(
+        "2025-01-15T14:00:00-08:00"
+      );
+    });
+
+    it("leaves a UTC 'Z' datetime unchanged", () => {
+      expect(withTimezoneOffset("2025-01-15T14:00:00Z", "America/New_York")).toBe(
+        "2025-01-15T14:00:00Z"
+      );
+    });
+
+    it("leaves a bare date (all-day event) unchanged", () => {
+      expect(withTimezoneOffset("2025-01-15", "America/New_York")).toBe("2025-01-15");
     });
   });
 });
