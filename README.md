@@ -77,6 +77,22 @@ Then use in mcp.json:
 }
 ```
 
+#### Option 4: Remote HTTP deployment (e.g. Render)
+
+By default this server speaks stdio (it's launched directly by an MCP client and exits if nothing is attached to its stdin - the exact failure you get running it as a plain Render web service). Setting the `PORT` env var switches it to Streamable HTTP transport instead, so it can run as a persistent hosted service.
+
+1. Deploy this repo to Render as a **Web Service**:
+   - Build command: `npm install && npm run build`
+   - Start command: `npm start`
+2. Set environment variables in the Render dashboard:
+   - `SKYLIGHT_EMAIL`, `SKYLIGHT_PASSWORD`, `SKYLIGHT_FRAME_ID` (and optionally `SKYLIGHT_TIMEZONE`) - same as any other install method.
+   - `MCP_ACCESS_TOKEN` - a long random secret (e.g. `openssl rand -hex 32`). **Required** - the server refuses to start over HTTP without it, since an unauthenticated remote endpoint would let anyone who finds the URL read and modify your Skylight account.
+   - Render sets `PORT` itself; you don't need to set it.
+3. Point your MCP client at `https://<your-app>.onrender.com/mcp?token=<MCP_ACCESS_TOKEN>`.
+   - Clients that support custom headers instead (e.g. `claude mcp add --header`) can send `Authorization: Bearer <MCP_ACCESS_TOKEN>` and omit the query param.
+
+Note this is a single-tenant deployment - it logs in to one Skylight account at startup and serves that account to whoever holds the token. It is not multi-user.
+
 ### Instructions for AI
 
 Copy this into your AI's custom instructions or system prompt:
