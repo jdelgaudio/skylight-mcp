@@ -8,9 +8,39 @@ import {
   updateCalendarEvent,
   deleteCalendarEvent,
 } from "../api/endpoints/calendar.js";
+import { findCategoryByName, getCategories } from "../api/endpoints/categories.js";
 import { getTodayDate, parseDate, formatDateForDisplay } from "../utils/dates.js";
 import { formatErrorForMcp } from "../utils/errors.js";
 import { getConfig } from "../config.js";
+
+/**
+ * Resolve family member names to Skylight category IDs (live lookup, same
+ * mechanism chores/rewards tools already use) - callers should never need
+ * to know or pass raw numeric category IDs.
+ */
+async function resolveCategoryIds(names: string[]): Promise<{ ids: string[] } | { error: string }> {
+  const ids: string[] = [];
+  const notFound: string[] = [];
+
+  for (const name of names) {
+    const category = await findCategoryByName(name);
+    if (category) {
+      ids.push(category.id);
+    } else {
+      notFound.push(name);
+    }
+  }
+
+  if (notFound.length > 0) {
+    const categories = await getCategories();
+    const available = categories.map((c) => c.attributes.label ?? c.id).join(", ");
+    return {
+      error: `Could not find family member(s): ${notFound.join(", ")}. Available: ${available || "none found"}`,
+    };
+  }
+
+  return { ids };
+}
 
 export function registerCalendarTools(server: McpServer): void {
   // get_calendar_events tool
@@ -185,11 +215,9 @@ Parameters:
 - allDay: Set to true for all-day events
 - description: Additional notes for the event
 - location: Where the event takes place
-- categoryIds: Family member IDs to associate with the event
+- categoryNames: Family member names to associate with the event (e.g., ["Dad", "Claire"])
 
-Returns: The created event details.
-
-Related: Use get_family_members to get category IDs for assignments.`,
+Returns: The created event details.`,
     {
       summary: z.string().describe("Event title (e.g., 'Dentist Appointment')"),
       startsAt: z.string().describe("Start time (ISO format like '2025-01-15T14:00:00')"),
@@ -197,11 +225,24 @@ Related: Use get_family_members to get category IDs for assignments.`,
       allDay: z.boolean().optional().default(false).describe("True for all-day events"),
       description: z.string().optional().describe("Additional notes for the event"),
       location: z.string().optional().describe("Event location"),
-      categoryIds: z.array(z.string()).optional().describe("Family member IDs to assign"),
+      categoryNames: z
+        .array(z.string())
+        .optional()
+        .describe("Family member names to assign (e.g., ['Dad', 'Claire']) - resolved to category IDs automatically"),
     },
-    async ({ summary, startsAt, endsAt, allDay, description, location, categoryIds }) => {
+    async ({ summary, startsAt, endsAt, allDay, description, location, categoryNames }) => {
       try {
         const config = getConfig();
+
+        let categoryIds: string[] | undefined;
+        if (categoryNames && categoryNames.length > 0) {
+          const resolved = await resolveCategoryIds(categoryNames);
+          if ("error" in resolved) {
+            return { content: [{ type: "text" as const, text: resolved.error }], isError: true };
+          }
+          categoryIds = resolved.ids;
+        }
+
         const event = await createCalendarEvent({
           summary,
           starts_at: startsAt,
@@ -248,7 +289,7 @@ Parameters:
 - endsAt: New end time (ISO format)
 - description: Updated notes
 - location: Updated location
-- categoryIds: Updated family member assignments
+- categoryNames: Updated family member assignments (e.g., ["Dad", "Claire"], or [] to clear)
 
 Returns: The updated event details.`,
     {
@@ -259,9 +300,12 @@ Returns: The updated event details.`,
       allDay: z.boolean().optional().describe("Change to all-day event"),
       description: z.string().optional().describe("Updated notes"),
       location: z.string().optional().describe("Updated location"),
-      categoryIds: z.array(z.string()).optional().describe("Updated family member assignments"),
+      categoryNames: z
+        .array(z.string())
+        .optional()
+        .describe("Updated family member names (e.g., ['Dad', 'Claire']), or [] to clear assignments - resolved to category IDs automatically"),
     },
-    async ({ eventId, summary, startsAt, endsAt, allDay, description, location, categoryIds }) => {
+    async ({ eventId, summary, startsAt, endsAt, allDay, description, location, categoryNames }) => {
       try {
         const updates: Record<string, unknown> = {};
         if (summary !== undefined) updates.summary = summary;
@@ -270,7 +314,18 @@ Returns: The updated event details.`,
         if (allDay !== undefined) updates.all_day = allDay;
         if (description !== undefined) updates.description = description;
         if (location !== undefined) updates.location = location;
-        if (categoryIds !== undefined) updates.category_ids = categoryIds;
+
+        if (categoryNames !== undefined) {
+          if (categoryNames.length === 0) {
+            updates.category_ids = [];
+          } else {
+            const resolved = await resolveCategoryIds(categoryNames);
+            if ("error" in resolved) {
+              return { content: [{ type: "text" as const, text: resolved.error }], isError: true };
+            }
+            updates.category_ids = resolved.ids;
+          }
+        }
 
         const event = await updateCalendarEvent(eventId, updates);
 
