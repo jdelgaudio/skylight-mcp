@@ -73,7 +73,25 @@ export async function startHttpServer(): Promise<void> {
     process.exit(1);
   }
 
-  const { hasPlus } = await initializeSkylight();
+  // Log in to Skylight in the background instead of before listen(): if the
+  // login fails at boot (bad credentials, Skylight outage, rate limit) the
+  // process used to exit before binding PORT, and Render marked the whole
+  // service as failed. Now the port is always bound, the health check stays
+  // green, and a failed login is retried on the next MCP session.
+  let skylightReady: Promise<{ hasPlus: boolean }> | null = null;
+  const ensureSkylight = (): Promise<{ hasPlus: boolean }> => {
+    if (!skylightReady) {
+      skylightReady = initializeSkylight().catch((error: unknown) => {
+        skylightReady = null;
+        throw error;
+      });
+    }
+    return skylightReady;
+  };
+  ensureSkylight().then(
+    ({ hasPlus }) => console.error(`Skylight login succeeded (Plus: ${hasPlus})`),
+    (error: unknown) => console.error("Skylight login failed at startup; will retry on next MCP session:", error)
+  );
 
   const sessions = new Map<string, Session>();
 
@@ -127,6 +145,19 @@ export async function startHttpServer(): Promise<void> {
               }
             };
 
+            let hasPlus: boolean;
+            try {
+              ({ hasPlus } = await ensureSkylight());
+            } catch (error) {
+              console.error("Skylight login failed:", error);
+              sendJson(res, 503, {
+                jsonrpc: "2.0",
+                error: { code: -32000, message: "Skylight login failed - check server logs and credentials" },
+                id: null,
+              });
+              return;
+            }
+
             const server = buildMcpServer(hasPlus);
             await server.connect(transport);
             await transport.handleRequest(req, res, body);
@@ -150,6 +181,6 @@ export async function startHttpServer(): Promise<void> {
 
   const port = Number(process.env.PORT);
   httpServer.listen(port, "0.0.0.0", () => {
-    console.error(`Skylight MCP Server listening on port ${port} (Plus: ${hasPlus})`);
+    console.error(`Skylight MCP Server listening on port ${port}`);
   });
 }
