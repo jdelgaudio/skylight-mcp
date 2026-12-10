@@ -138,7 +138,7 @@ function parseAuthenticityToken(html: string): string {
 }
 
 function parseAuthorizationCode(location: string, expectedState: string): string {
-  const url = new URL(location);
+  const url = new URL(location, SKYLIGHT_BASE_URL);
   const state = url.searchParams.get("state");
   const code = url.searchParams.get("code");
 
@@ -280,28 +280,186 @@ async function submitLoginForm(
   throw new Error(`Skylight login form submission failed: HTTP ${response.status}${errorBody ? ` - ${errorBody.slice(0, 200)}` : ""}`);
 }
 
-async function authorizeAuthenticatedSession(authorizeUrl: string, cookieJar: CookieJar): Promise<string> {
+interface HtmlForm {
+  action: string;
+  method: string;
+  fields: Record<string, string>;
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x2F;/gi, "/")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+function getHtmlAttribute(tag: string, name: string): string | undefined {
+  const match = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+  if (!match) {
+    return undefined;
+  }
+  return decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? "");
+}
+
+export function parseHtmlForms(html: string): HtmlForm[] {
+  const forms: HtmlForm[] = [];
+  const formRegex = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  let formMatch: RegExpExecArray | null;
+
+  while ((formMatch = formRegex.exec(html)) !== null) {
+    const openTag = `<form ${formMatch[1]}>`;
+    const fields: Record<string, string> = {};
+    const inputRegex = /<(?:input|button)\b[^>]*>/gi;
+    let inputMatch: RegExpExecArray | null;
+
+    while ((inputMatch = inputRegex.exec(formMatch[2])) !== null) {
+      const tag = inputMatch[0];
+      const name = getHtmlAttribute(tag, "name");
+      if (!name) {
+        continue;
+      }
+      const type = (getHtmlAttribute(tag, "type") ?? "").toLowerCase();
+      if (type === "checkbox" || type === "radio") {
+        if (!/\schecked\b/i.test(tag)) {
+          continue;
+        }
+      }
+      // Submit buttons only count if they're the first one seen with that name.
+      if ((type === "submit" || tag.toLowerCase().startsWith("<button")) && name in fields) {
+        continue;
+      }
+      fields[name] = getHtmlAttribute(tag, "value") ?? "";
+    }
+
+    forms.push({
+      action: getHtmlAttribute(openTag, "action") ?? "",
+      method: (getHtmlAttribute(openTag, "method") ?? "get").toLowerCase(),
+      fields,
+    });
+  }
+
+  return forms;
+}
+
+/**
+ * Short, secret-free description of an unexpected HTML page for error messages:
+ * its <title> and the actions of any forms on it.
+ */
+function describeHtmlPage(html: string): string {
+  const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim();
+  const forms = parseHtmlForms(html).map((form) => `${form.method.toUpperCase()} ${form.action || "(self)"}`);
+  const parts: string[] = [];
+  if (title) {
+    parts.push(`title "${title.slice(0, 80)}"`);
+  }
+  if (forms.length > 0) {
+    parts.push(`forms: ${forms.join(", ")}`);
+  }
+  return parts.length > 0 ? ` (${parts.join("; ")})` : "";
+}
+
+function isLoginPage(html: string): boolean {
+  return /type=["']?password/i.test(html);
+}
+
+/**
+ * Doorkeeper-style consent page: a form that POSTs back to /oauth/authorize
+ * (the "Deny" form uses _method=delete, so skip that one).
+ */
+function findConsentForm(html: string): HtmlForm | undefined {
+  return parseHtmlForms(html).find(
+    (form) =>
+      form.method === "post" &&
+      /\/oauth\/authorize/.test(form.action) &&
+      (form.fields._method ?? "").toLowerCase() !== "delete"
+  );
+}
+
+async function submitConsentForm(
+  form: HtmlForm,
+  referer: string,
+  cookieJar: CookieJar
+): Promise<string> {
   const response = await fetchWithCookies(
-    authorizeUrl,
+    new URL(form.action, SKYLIGHT_BASE_URL).toString(),
     {
-      method: "GET",
+      method: "POST",
       headers: {
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: `${SKYLIGHT_BASE_URL}/auth/session/new`,
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: SKYLIGHT_BASE_URL,
+        Referer: referer,
         "User-Agent": WEB_USER_AGENT,
       },
+      body: new URLSearchParams(form.fields),
     },
     cookieJar
   );
 
   const location = response.headers.get("location");
-  if (response.status !== 302 || !location) {
+  if (response.status === 302 && location) {
     response.body?.cancel();
-    throw new Error(`Unexpected post-login authorize response: HTTP ${response.status}`);
+    return location;
   }
 
-  response.body?.cancel();
-  return location;
+  const html = await response.text();
+  throw new Error(`Unexpected OAuth consent response: HTTP ${response.status}${describeHtmlPage(html)}`);
+}
+
+async function authorizeAuthenticatedSession(authorizeUrl: string, cookieJar: CookieJar): Promise<string> {
+  let url = authorizeUrl;
+
+  // Follow a few same-site redirects (e.g. /auth/session/... -> /oauth/authorize)
+  // until we land on the redirect back to the web app carrying ?code=.
+  for (let hop = 0; hop < 5; hop += 1) {
+    const response = await fetchWithCookies(
+      url,
+      {
+        method: "GET",
+        headers: {
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          Referer: `${SKYLIGHT_BASE_URL}/auth/session/new`,
+          "User-Agent": WEB_USER_AGENT,
+        },
+      },
+      cookieJar
+    );
+
+    const location = response.headers.get("location");
+    if ((response.status === 301 || response.status === 302 || response.status === 303) && location) {
+      response.body?.cancel();
+      const next = new URL(location, url);
+      if (next.searchParams.has("code") || next.origin !== new URL(SKYLIGHT_BASE_URL).origin) {
+        return next.toString();
+      }
+      url = next.toString();
+      continue;
+    }
+
+    const html = await response.text();
+
+    if (response.status === 200) {
+      const consentForm = findConsentForm(html);
+      if (consentForm) {
+        console.error("[auth] Approving OAuth consent screen.");
+        return submitConsentForm(consentForm, url, cookieJar);
+      }
+
+      if (isLoginPage(html)) {
+        throw new Error(
+          "Skylight sent the login page back after submitting credentials. " +
+            "Check SKYLIGHT_EMAIL and SKYLIGHT_PASSWORD (and that the account doesn't require extra verification)."
+        );
+      }
+    }
+
+    throw new Error(`Unexpected post-login authorize response: HTTP ${response.status}${describeHtmlPage(html)}`);
+  }
+
+  throw new Error("Too many redirects during Skylight OAuth authorize step");
 }
 
 async function exchangeAuthorizationCode(code: string, codeVerifier: string): Promise<string> {
